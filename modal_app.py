@@ -1,0 +1,152 @@
+"""kenly-qgen on Modal (https://modal.com).
+
+Two parts:
+  1. `serve`  — an open model behind vLLM's OpenAI-compatible API, on one GPU. Scales to zero when idle.
+  2. `api`    — a small HTTPS API for jobs: POST /jobs starts a generation (runs `generate` on CPU, which
+               calls `serve`), GET /jobs/{id} returns its status and, when done, the draft Markdown and report.
+               This is what Kenly's admin will call in plan 7 phase B.
+
+Deploy:
+  modal secret create kenly-qgen KENLY_QGEN_LLM_KEY=<long random> KENLY_QGEN_API_TOKEN=<long random>
+  modal deploy modal_app.py
+
+Both endpoints require `Authorization: Bearer <token>`: the model with KENLY_QGEN_LLM_KEY, the job API with
+KENLY_QGEN_API_TOKEN. Keep them different: the job API token is the one Kenly's server will hold.
+"""
+import os
+import subprocess
+
+import modal
+
+APP_NAME = "kenly-qgen"
+# One model drafts and checks. Qwen3-14B fits one L40S (48 GB) in bf16 with room for a 32k context.
+# Change MODEL and GPU together; see docs/MODAL.md for other sizes.
+MODEL = os.environ.get("KENLY_QGEN_MODEL", "Qwen/Qwen3-14B")
+GPU = os.environ.get("KENLY_QGEN_GPU", "L40S")
+VLLM_VERSION = os.environ.get("KENLY_QGEN_VLLM", "0.11.0")
+MAX_LEN = 32768
+PORT = 8000
+MINUTES = 60
+
+app = modal.App(APP_NAME)
+secret = modal.Secret.from_name("kenly-qgen")
+hf_cache = modal.Volume.from_name("kenly-qgen-hf-cache", create_if_missing=True)
+vllm_cache = modal.Volume.from_name("kenly-qgen-vllm-cache", create_if_missing=True)
+
+vllm_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_pip_install(f"vllm=={VLLM_VERSION}", "huggingface_hub[hf_transfer]")
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+)
+
+job_image = (
+    modal.Image.debian_slim(python_version="3.12")
+    .uv_pip_install("httpx>=0.27", "beautifulsoup4>=4.12", "pydantic>=2.7", "fastapi[standard]>=0.115")
+    .add_local_python_source("kenly_qgen")
+)
+
+
+@app.function(
+    image=vllm_image,
+    gpu=GPU,
+    secrets=[secret],
+    volumes={"/root/.cache/huggingface": hf_cache, "/root/.cache/vllm": vllm_cache},
+    scaledown_window=10 * MINUTES,  # stay warm between the calls of one run, then scale to zero
+    timeout=30 * MINUTES,
+    max_containers=1,
+)
+@modal.concurrent(max_inputs=16)
+@modal.web_server(port=PORT, startup_timeout=15 * MINUTES)
+def serve():
+    cmd = [
+        "vllm", "serve", MODEL,
+        "--served-model-name", MODEL,
+        "--host", "0.0.0.0", "--port", str(PORT),
+        "--api-key", os.environ["KENLY_QGEN_LLM_KEY"],
+        "--max-model-len", str(MAX_LEN),
+        "--gpu-memory-utilization", "0.92",
+        "--enable-prefix-caching",  # the system prompts repeat on every call
+    ]
+    subprocess.Popen(cmd)
+
+
+@app.function(image=job_image, secrets=[secret], timeout=3 * 60 * MINUTES, max_containers=4)
+def generate(payload: dict) -> dict:
+    """Run one job. Calls the model through `serve`'s public URL with its API key."""
+    from kenly_qgen.llm import OpenAICompatible
+    from kenly_qgen.output import rejected_json
+    from kenly_qgen.pipeline import DEFAULT_TARGETS, Job, run
+
+    targets = dict(zip(DEFAULT_TARGETS, payload.get("counts") or DEFAULT_TARGETS.values()))
+    job = Job(
+        url=payload["url"],
+        kind=payload.get("kind", "tool"),
+        subject=payload.get("subject", ""),
+        prefix=payload.get("prefix", "gen"),
+        targets=targets,
+        products=payload.get("products", []),
+        existing_markdown=payload.get("existing_markdown", ""),
+        max_pages=min(int(payload.get("max_pages", 500)), 500),
+        delay=max(float(payload.get("delay", 1.0)), 1.0),  # never faster than one request a second
+    )
+    extra = {"chat_template_kwargs": {"enable_thinking": False}} if "qwen3" in MODEL.lower() else None
+    llm = OpenAICompatible(serve.get_web_url(), MODEL, os.environ["KENLY_QGEN_LLM_KEY"], extra=extra)
+    res = run(job, llm)
+    return {"markdown": res.markdown, "report": res.report, "rejected": rejected_json(res.verified)}
+
+
+@app.function(image=job_image, secrets=[secret])
+@modal.asgi_app()
+def api():
+    return build_api(lambda payload: generate.spawn(payload).object_id)
+
+
+def build_api(spawn):
+    """The job API as a FastAPI app; `spawn(payload) -> job id` starts a run (Modal in production, a stub in tests)."""
+    import hmac
+
+    from fastapi import Depends, FastAPI, Header, HTTPException
+    from pydantic import BaseModel, Field, HttpUrl
+
+    web = FastAPI(title="kenly-qgen", docs_url=None, redoc_url=None, openapi_url=None)
+
+    def auth(authorization: str = Header(default="")) -> None:
+        want = os.environ.get("KENLY_QGEN_API_TOKEN", "")
+        got = authorization.removeprefix("Bearer ").strip()
+        if not want or not hmac.compare_digest(got.encode(), want.encode()):
+            raise HTTPException(status_code=401, detail="unauthorized")
+
+    class JobIn(BaseModel):
+        url: HttpUrl
+        kind: str = Field(default="tool", pattern="^(tool|domain)$")
+        subject: str = Field(default="", max_length=120)
+        prefix: str = Field(default="gen", pattern="^[a-z0-9-]{1,24}$")
+        counts: list[int] = Field(default=[15, 24, 30], min_length=3, max_length=3)
+        products: list[str] = Field(default=[], max_length=20)
+        existing_markdown: str = Field(default="", max_length=500_000)
+        max_pages: int = Field(default=500, ge=1, le=500)
+
+    @web.post("/jobs", status_code=202, dependencies=[Depends(auth)])
+    def start(job: JobIn) -> dict:
+        if any(c < 0 or c > 60 for c in job.counts):
+            raise HTTPException(status_code=422, detail="counts must be 0–60")
+        return {"id": spawn(job.model_dump(mode="json"))}
+
+    @web.get("/jobs/{job_id}", dependencies=[Depends(auth)])
+    def status(job_id: str) -> dict:
+        try:
+            call = modal.FunctionCall.from_id(job_id)
+            result = call.get(timeout=0)
+        except TimeoutError:
+            return {"id": job_id, "status": "running"}
+        except modal.exception.NotFoundError:
+            raise HTTPException(status_code=404, detail="no such job") from None
+        except Exception as e:  # the job itself failed
+            return {"id": job_id, "status": "failed", "error": str(e)[:500]}
+        return {"id": job_id, "status": "done", **result}
+
+    @web.get("/health")
+    def health() -> dict:
+        return {"ok": True, "model": MODEL}
+
+    return web

@@ -1,0 +1,119 @@
+"""Prompts and JSON schemas. The rules mirror the style guide of Kenly's hand-written questions."""
+from __future__ import annotations
+
+LEVEL_GUIDE = """Levels:
+- Beginner: what a tool or concept is for, the first commands, basic terms. Answerable after the getting-started pages.
+- Expert: everyday use, options and flags, common mistakes, how parts fit together.
+- Master: edge cases, trade-offs, failure modes, security consequences, choosing between approaches."""
+
+PLAN_SYSTEM = f"""You plan a multiple-choice quiz from documentation sections.
+Spread the questions across topics so they do not bunch on one page (for example the install page).
+Each plan item names one topic, its level, the ids of the sections that support it, and how many questions to write.
+Only use section ids from the list you are given.
+{LEVEL_GUIDE}"""
+
+PLAN_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "items": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "level": {"type": "string", "enum": ["Beginner", "Expert", "Master"]},
+                    "topic": {"type": "string"},
+                    "section_ids": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 4},
+                    "count": {"type": "integer", "minimum": 1, "maximum": 12},
+                },
+                "required": ["level", "topic", "section_ids", "count"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["items"],
+    "additionalProperties": False,
+}
+
+DRAFT_RULES = """Rules for every question:
+- Exactly four options and exactly one clearly correct option.
+- Wrong options are plausible: real commands, flags, terms or behaviours from the same area, never silly or made up to look wrong.
+- No "all of the above", "none of the above" or "both A and B".
+- Do not hint at the answer through length or wording; options have similar length and form.
+- The question stands alone: no "according to this page" or "in the text above".
+- The explanation (1–2 sentences) says why the answer is right, in your own words. Never copy sentences from the docs.
+- "reference" is the URL of the one section that supports the answer, copied exactly from the list.
+- "excerpt" is a short exact quote (8–40 words) from that section that proves the answer. Copy it character for character.
+- 1–3 lowercase topics, like "env", "secrets", "ci".
+- Put commands, flags, file names and code in `backticks`."""
+
+DOMAIN_RULE = """This is a DOMAIN quiz: every question must be answerable without knowing any particular product.
+Do not name a product, brand or tool in the question or the correct answer unless the question is about a standard (Git, Docker, a language) that the topic needs."""
+
+DRAFT_SYSTEM = f"""You write multiple-choice quiz questions from documentation sections, for developers.
+{DRAFT_RULES}
+{LEVEL_GUIDE}"""
+
+DRAFT_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "questions": {
+            "type": "array",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "level": {"type": "string", "enum": ["Beginner", "Expert", "Master"]},
+                    "question": {"type": "string"},
+                    "options": {"type": "array", "items": {"type": "string"}, "minItems": 4, "maxItems": 4},
+                    "correct_index": {"type": "integer", "minimum": 0, "maximum": 3},
+                    "explanation": {"type": "string"},
+                    "reference": {"type": "string"},
+                    "excerpt": {"type": "string"},
+                    "topics": {"type": "array", "items": {"type": "string"}, "maxItems": 3},
+                },
+                "required": ["level", "question", "options", "correct_index", "explanation", "reference", "excerpt", "topics"],
+                "additionalProperties": False,
+            },
+        }
+    },
+    "required": ["questions"],
+    "additionalProperties": False,
+}
+
+CHECK_SYSTEM = """You check a quiz question against ONE documentation section.
+Use only the section text. Do not use outside knowledge.
+Pick the option the section supports. If the section does not support any option, answer -1.
+Say whether a careful reader could also defend a different option from this section."""
+
+CHECK_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "answer_index": {"type": "integer", "minimum": -1, "maximum": 3},
+        "another_defensible": {"type": "boolean"},
+        "reason": {"type": "string"},
+    },
+    "required": ["answer_index", "another_defensible", "reason"],
+    "additionalProperties": False,
+}
+
+
+def plan_user(sections: list[tuple[str, str, str]], targets: dict[str, int], kind: str, subject: str) -> str:
+    lines = [f"Subject: {subject} ({kind} quiz).", "Questions needed: " + ", ".join(f"{k} {v}" for k, v in targets.items()) + ".", "", "Sections (id | title | start of text):"]
+    lines += [f"{sid} | {title} | {summary}" for sid, title, summary in sections]
+    return "\n".join(lines)
+
+
+def draft_user(topic: str, level: str, count: int, sections: list[tuple[str, str]], kind: str, avoid: list[str]) -> str:
+    parts = [f"Write {count} {level} question(s) about: {topic}."]
+    if kind == "domain":
+        parts.append(DOMAIN_RULE)
+    if avoid:
+        parts.append("Do not repeat these existing questions:\n" + "\n".join(f"- {q}" for q in avoid[:40]))
+    parts.append("Sections:")
+    for url, text in sections:
+        parts.append(f"=== {url}\n{text}")
+    return "\n\n".join(parts)
+
+
+def check_user(section_text: str, question: str, options: list[str]) -> str:
+    opts = "\n".join(f"{i}. {o}" for i, o in enumerate(options))
+    return f"Section:\n{section_text}\n\nQuestion: {question}\nOptions:\n{opts}"
