@@ -1,0 +1,23 @@
+# ── Variable contract (evnx) ─────────────────────────────────────────
+# What each variable in .env is. Checked by `evnx validate` and `evnx spec check`.
+
+[vars.KENLY_QGEN_LLM_KEY]
+required = true
+secret = true
+description = "Protects the model endpoint (vLLM --api-key); also pushed to the Modal secret"
+format = "regex:^[0-9a-f]{64}$"
+
+[vars.KENLY_QGEN_API_TOKEN]
+required = true
+secret = true
+description = "Protects the job API (POST /jobs); Kenly's server will hold it"
+format = "regex:^[0-9a-f]{64}$"
+
+[vars.KENLY_QGEN_LLM_URL]
+required = false
+format = "url"
+description = "The Modal model URL, for the local kenly-qgen CLI"
+
+[vars.KENLY_QGEN_LLM_MODEL]
+required = false
+description = "Model name the endpoint serves, for the local kenly-qgen CLI"

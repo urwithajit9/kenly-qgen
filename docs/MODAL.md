@@ -9,19 +9,27 @@ pip install modal
 modal setup            # opens the browser to sign in and stores a token in ~/.modal.toml
 ```
 
-## 2. Secrets
+## 2. Secrets, kept in `.env` with evnx
 
-Create two long random tokens and store them in your password manager. Don't put them in the repo.
+The two tokens live in a git-ignored `.env`, checked by [evnx](https://evnx.dev) against the contract in `.evnx.toml`, and are pushed from there to a Modal secret. `.env` is the single place you change them.
 
 ```bash
-LLM_KEY=$(openssl rand -hex 32); API_TOKEN=$(openssl rand -hex 32)
-modal secret create kenly-qgen KENLY_QGEN_LLM_KEY="$LLM_KEY" KENLY_QGEN_API_TOKEN="$API_TOKEN"
+evnx sync --direction reverse                               # creates .env from .env.example
+openssl rand -hex 32 | evnx set KENLY_QGEN_LLM_KEY --yes      # random, never shown or kept in shell history
+openssl rand -hex 32 | evnx set KENLY_QGEN_API_TOKEN --yes
+evnx set KENLY_QGEN_LLM_URL=https://<workspace>--kenly-qgen-serve.modal.run --yes   # after the first deploy
+evnx validate                                               # both tokens present, 64 hex characters, not placeholders
+evnx scan                                                   # nothing secret in files git would commit
+
+modal secret create kenly-qgen --from-dotenv .env --force   # push to Modal (re-run after any change)
 ```
 
 - `KENLY_QGEN_LLM_KEY` protects the model endpoint. Without it, anyone who found the URL could use your GPU.
 - `KENLY_QGEN_API_TOKEN` protects the job API. Kenly's server will hold this one in phase B.
 
-If the model is gated on Hugging Face, add `HF_TOKEN=<read token>` to the same secret. Qwen3 isn't gated.
+Back `.env` up with `evnx backup` (encrypted), or keep the two values in your password manager. To rotate a token, set a new value with `evnx set`, push the secret again and run `modal deploy modal_app.py` so running containers pick it up.
+
+If the model is gated on Hugging Face, add `HF_TOKEN` the same way (`evnx set HF_TOKEN`). Qwen3 isn't gated.
 
 ## 3. Deploy
 

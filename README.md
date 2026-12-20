@@ -41,13 +41,11 @@ docs URL → 1 Collect → 2 Plan topics → 3 Draft → 4 Verify → draft .md 
 
 You need an OpenAI-compatible model endpoint. The intended one is this repo's Modal deployment ([docs/MODAL.md](docs/MODAL.md)). A local vLLM or Ollama server, or a hosted provider, works too.
 
+Settings live in a git-ignored `.env`, managed with [evnx](https://evnx.dev) (see [docs/MODAL.md](docs/MODAL.md#2-secrets-kept-in-env-with-evnx)). `evnx run` passes them to the command without exporting them into your shell:
+
 ```bash
 pip install -e ".[dev]"
-export KENLY_QGEN_LLM_URL=https://<you>--kenly-qgen-serve.modal.run
-export KENLY_QGEN_LLM_KEY=<the model key>
-export KENLY_QGEN_LLM_MODEL=Qwen/Qwen3-14B
-
-kenly-qgen generate --url https://docs.evnx.dev --kind tool --subject "the evnx CLI" \
+evnx run -- kenly-qgen generate --url https://docs.evnx.dev --kind tool --subject "the evnx CLI" \
   --prefix evnx --existing ../kenly-platform/content/kenly-quizzes/evnx.md \
   --out out/evnx.draft.md -v
 ```

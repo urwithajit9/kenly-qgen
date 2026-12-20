@@ -8,3 +8,4 @@ out/
 *.draft.md
 *.rejected.json
 .env
+*.bak
