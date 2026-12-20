@@ -25,7 +25,8 @@ APP_NAME = "kenly-qgen"
 MODEL = os.environ.get("KENLY_QGEN_MODEL", "Qwen/Qwen3-14B")
 GPU = os.environ.get("KENLY_QGEN_GPU", "L40S")
 VLLM_VERSION = os.environ.get("KENLY_QGEN_VLLM", "0.11.0")
-MAX_LEN = 32768
+# Context length: 32k fits a 14B model on 48 GB; smaller GPUs get 16k.
+MAX_LEN = int(os.environ.get("KENLY_QGEN_MAX_LEN", "32768" if GPU in ("L40S", "A100", "A100-80GB", "H100") else "16384"))
 PORT = 8000
 MINUTES = 60
 
@@ -37,12 +38,15 @@ vllm_cache = modal.Volume.from_name("kenly-qgen-vllm-cache", create_if_missing=T
 vllm_image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install(f"vllm=={VLLM_VERSION}", "huggingface_hub[hf_transfer]")
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1"})
+    # Bake the deploy-time choice into the image: containers re-import this file without the
+    # deployer's environment, and must load the same model the GPU was sized for.
+    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "KENLY_QGEN_MODEL": MODEL, "KENLY_QGEN_GPU": GPU})
 )
 
 job_image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install("httpx>=0.27", "beautifulsoup4>=4.12", "pydantic>=2.7", "fastapi[standard]>=0.115")
+    .env({"KENLY_QGEN_MODEL": MODEL, "KENLY_QGEN_GPU": GPU})
     # Ship the package source itself, so `modal deploy` works from any Python, installed or not.
     .add_local_dir(Path(__file__).parent / "src" / "kenly_qgen", remote_path="/root/kenly_qgen")
 )
