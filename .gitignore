@@ -9,3 +9,7 @@ out/
 *.rejected.json
 .env
 *.bak
+
+# ── evnx generated ─────────────────────────────────────────
+# Written by evnx. These files may contain secrets — do not commit.
+.evnx/backups.json
