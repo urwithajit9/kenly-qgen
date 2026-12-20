@@ -59,7 +59,7 @@ job_image = (
     gpu=GPU,
     secrets=[secret],
     volumes={"/root/.cache/huggingface": hf_cache, "/root/.cache/vllm": vllm_cache},
-    scaledown_window=10 * MINUTES,  # stay warm between the calls of one run, then scale to zero
+    scaledown_window=2 * MINUTES,  # warm between the calls of one run, then scale to zero (idle GPU time is billed)
     timeout=30 * MINUTES,
     max_containers=1,
 )

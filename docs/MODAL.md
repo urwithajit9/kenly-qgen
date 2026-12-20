@@ -49,7 +49,7 @@ Modal prints two URLs, possibly with a region in them (for example `…-serve.us
 
 Modal answers a web request that takes over 150 seconds with a redirect to keep waiting, so always pass `-L` to curl. Without it, curl prints nothing.
 
-The first request downloads the model weights (about 30 GB) into the `kenly-qgen-hf-cache` volume and starts vLLM. Expect **5–10 minutes** the first time. After that, a cold start takes 1–3 minutes, and the container stays warm for 10 minutes after the last call.
+The first request downloads the model weights (about 30 GB) into the `kenly-qgen-hf-cache` volume and starts vLLM. Expect **5–10 minutes** the first time. After that, a cold start takes 1–3 minutes, and the container stays warm for 2 minutes after the last call.
 
 Check it:
 ```bash
