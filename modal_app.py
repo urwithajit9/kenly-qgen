@@ -31,7 +31,8 @@ PORT = 8000
 MINUTES = 60
 
 app = modal.App(APP_NAME)
-secret = modal.Secret.from_name("kenly-qgen")
+# Deploy fails early, with a clear message, if a key is missing from the secret.
+secret = modal.Secret.from_name("kenly-qgen", required_keys=["KENLY_QGEN_LLM_KEY", "KENLY_QGEN_API_TOKEN"])
 hf_cache = modal.Volume.from_name("kenly-qgen-hf-cache", create_if_missing=True)
 vllm_cache = modal.Volume.from_name("kenly-qgen-vllm-cache", create_if_missing=True)
 
@@ -112,7 +113,10 @@ def build_api(spawn):
     import hmac
 
     from fastapi import Depends, FastAPI, Header, HTTPException
+    from fastapi.responses import HTMLResponse
     from pydantic import BaseModel, Field, HttpUrl
+
+    from kenly_qgen.webui import CSP, PAGE
 
     web = FastAPI(title="kenly-qgen", docs_url=None, redoc_url=None, openapi_url=None)
 
@@ -150,6 +154,11 @@ def build_api(spawn):
         except Exception as e:  # the job itself failed
             return {"id": job_id, "status": "failed", "error": str(e)[:500]}
         return {"id": job_id, "status": "done", **result}
+
+    @web.get("/", response_class=HTMLResponse, include_in_schema=False)
+    def ui() -> HTMLResponse:
+        # The page itself is public and holds no secret; every job call needs the token.
+        return HTMLResponse(PAGE, headers={"content-security-policy": CSP, "x-content-type-options": "nosniff", "referrer-policy": "no-referrer"})
 
     @web.get("/health")
     def health() -> dict:

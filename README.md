@@ -63,9 +63,12 @@ Then review the draft. Delete or fix questions, keeping each one true to its ref
 cd ../kenly-platform && pnpm tsx scripts/validate-questions.ts ../kenly-qgen/out/evnx.draft.md
 ```
 
-## Job API (on Modal)
+## Web page and job API (on Modal)
 
-`modal deploy modal_app.py` also deploys a small API. Kenly's admin will use it in plan 7 phase B.
+`modal deploy modal_app.py` also deploys a small API with a web page at its root:
+`https://<workspace>--kenly-qgen-api.modal.run/`. Paste the API token, fill in the docs URL and counts,
+start a job, and download the draft `.md` when it is done. The page holds no secret; the token stays in
+that browser tab. Kenly's admin will call the same API in plan 7 phase B.
 
 ```bash
 curl -X POST https://<you>--kenly-qgen-api.modal.run/jobs \

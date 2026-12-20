@@ -30,3 +30,12 @@ def test_jobs_validate_input(client):
     assert client.post("/jobs", json={"url": "https://x.dev", "counts": [1, 2, 999]}, headers=h).status_code == 422
     assert client.get("/docs").status_code == 404
     assert client.get("/health").json()["ok"] is True
+
+
+def test_web_page_is_served_with_a_strict_policy_and_no_secret(client):
+    r = client.get("/")
+    assert r.status_code == 200 and "kenly-qgen" in r.text
+    assert "frame-ancestors 'none'" in r.headers["content-security-policy"]
+    assert "connect-src 'self'" in r.headers["content-security-policy"]
+    assert "t0ken" not in r.text
+    assert "innerHTML" not in r.text  # results are shown as text only
