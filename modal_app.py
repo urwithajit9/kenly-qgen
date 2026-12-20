@@ -38,10 +38,11 @@ vllm_cache = modal.Volume.from_name("kenly-qgen-vllm-cache", create_if_missing=T
 
 vllm_image = (
     modal.Image.debian_slim(python_version="3.12")
-    .uv_pip_install(f"vllm=={VLLM_VERSION}", "huggingface_hub[hf_transfer]")
+    # vLLM 0.11 calls tokenizer APIs that transformers 5 removed; keep them in step when changing VLLM_VERSION.
+    .uv_pip_install(f"vllm=={VLLM_VERSION}", "transformers>=4.56,<5", "huggingface_hub")
     # Bake the deploy-time choice into the image: containers re-import this file without the
     # deployer's environment, and must load the same model the GPU was sized for.
-    .env({"HF_HUB_ENABLE_HF_TRANSFER": "1", "KENLY_QGEN_MODEL": MODEL, "KENLY_QGEN_GPU": GPU})
+    .env({"HF_XET_HIGH_PERFORMANCE": "1", "KENLY_QGEN_MODEL": MODEL, "KENLY_QGEN_GPU": GPU})
 )
 
 job_image = (
@@ -69,12 +70,13 @@ def serve():
         "vllm", "serve", MODEL,
         "--served-model-name", MODEL,
         "--host", "0.0.0.0", "--port", str(PORT),
-        "--api-key", os.environ["KENLY_QGEN_LLM_KEY"],
         "--max-model-len", str(MAX_LEN),
         "--gpu-memory-utilization", "0.92",
         "--enable-prefix-caching",  # the system prompts repeat on every call
     ]
-    subprocess.Popen(cmd)
+    # The key goes in through VLLM_API_KEY, never as --api-key: vLLM logs its command-line arguments.
+    env = {**os.environ, "VLLM_API_KEY": os.environ["KENLY_QGEN_LLM_KEY"]}
+    subprocess.Popen(cmd, env=env)
 
 
 @app.function(image=job_image, secrets=[secret], timeout=3 * 60 * MINUTES, max_containers=4)

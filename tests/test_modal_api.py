@@ -39,3 +39,10 @@ def test_web_page_is_served_with_a_strict_policy_and_no_secret(client):
     assert "connect-src 'self'" in r.headers["content-security-policy"]
     assert "t0ken" not in r.text
     assert "innerHTML" not in r.text  # results are shown as text only
+
+
+def test_model_key_is_never_a_command_line_argument():
+    """vLLM logs its arguments; the key must arrive through VLLM_API_KEY instead."""
+    src = open(modal_app.__file__).read()
+    assert '"--api-key"' not in src
+    assert '"VLLM_API_KEY"' in src
