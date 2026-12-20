@@ -15,6 +15,7 @@ KENLY_QGEN_API_TOKEN. Keep them different: the job API token is the one Kenly's 
 """
 import os
 import subprocess
+from pathlib import Path
 
 import modal
 
@@ -42,7 +43,8 @@ vllm_image = (
 job_image = (
     modal.Image.debian_slim(python_version="3.12")
     .uv_pip_install("httpx>=0.27", "beautifulsoup4>=4.12", "pydantic>=2.7", "fastapi[standard]>=0.115")
-    .add_local_python_source("kenly_qgen")
+    # Ship the package source itself, so `modal deploy` works from any Python, installed or not.
+    .add_local_dir(Path(__file__).parent / "src" / "kenly_qgen", remote_path="/root/kenly_qgen")
 )
 
 
