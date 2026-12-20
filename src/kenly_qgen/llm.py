@@ -33,7 +33,9 @@ class OpenAICompatible:
     ):
         self.url = base_url.rstrip("/") + ("/chat/completions" if base_url.rstrip("/").endswith("/v1") else "/v1/chat/completions")
         self.model = model
-        self.client = client or httpx.Client(timeout=300)
+        # Modal answers a request that runs past 150 s with a 303 to a result URL; following it (as a GET)
+        # keeps waiting for the same call. A cold start or a long completion would fail without this.
+        self.client = client or httpx.Client(timeout=300, follow_redirects=True, max_redirects=20)
         self.headers = {"authorization": f"Bearer {api_key}"} if api_key else {}
         self.retries = retries
         # Sent with every request, e.g. {"chat_template_kwargs": {"enable_thinking": False}} for Qwen3 on vLLM.

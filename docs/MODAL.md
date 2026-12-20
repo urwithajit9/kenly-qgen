@@ -17,19 +17,22 @@ The two tokens live in a git-ignored `.env`, checked by [evnx](https://evnx.dev)
 evnx sync --direction reverse                               # creates .env from .env.example
 openssl rand -hex 32 | evnx set KENLY_QGEN_LLM_KEY --yes      # random, never shown or kept in shell history
 openssl rand -hex 32 | evnx set KENLY_QGEN_API_TOKEN --yes
-evnx set KENLY_QGEN_LLM_URL=https://<workspace>--kenly-qgen-serve.modal.run --yes   # after the first deploy
 evnx validate                                               # both tokens present, 64 hex characters, not placeholders
 evnx scan                                                   # nothing secret in files git would commit
 
-modal secret create kenly-qgen --from-dotenv .env --force   # push to Modal (re-run after any change)
+scripts/modal-secret.sh                                     # validate, then push only the two tokens to Modal
 ```
+
+`scripts/modal-secret.sh` runs `evnx validate`, writes the two tokens with `evnx convert --to json` to a private temp file, calls `modal secret create kenly-qgen --from-json … --force` and deletes the file. It doesn't need `python-dotenv` (which `modal secret create --from-dotenv` does), and it keeps the local-only settings (`KENLY_QGEN_LLM_URL`, `KENLY_QGEN_LLM_MODEL`) out of Modal.
+
+To copy a token somewhere, such as the web page or a password manager, without printing it: `evnx get KENLY_QGEN_API_TOKEN --reveal | xclip -selection clipboard`.
 
 - `KENLY_QGEN_LLM_KEY` protects the model endpoint. Without it, anyone who found the URL could use your GPU.
 - `KENLY_QGEN_API_TOKEN` protects the job API. Kenly's server will hold this one in phase B.
 
-Back `.env` up with `evnx backup` (encrypted), or keep the two values in your password manager. To rotate a token, set a new value with `evnx set`, push the secret again and run `modal deploy modal_app.py` so running containers pick it up.
+Back `.env` up with `evnx backup` (encrypted), or keep the two values in your password manager. To rotate a token: `openssl rand -hex 32 | evnx set KENLY_QGEN_LLM_KEY --yes`, then `scripts/modal-secret.sh`, then `modal deploy modal_app.py` so new containers use it.
 
-If the model is gated on Hugging Face, add `HF_TOKEN` the same way (`evnx set HF_TOKEN`). Qwen3 isn't gated.
+If the model is gated on Hugging Face, add `HF_TOKEN` the same way (`evnx set HF_TOKEN`) and add it to `KEYS` in `scripts/modal-secret.sh`. Qwen3 isn't gated.
 
 ## 3. Deploy
 
@@ -38,16 +41,20 @@ pip install -e ".[modal]"
 modal deploy modal_app.py
 ```
 
-Modal prints two URLs:
+Modal prints two URLs, possibly with a region in them (for example `…-serve.us-east.modal.run`):
 - `https://<workspace>--kenly-qgen-serve.modal.run`: the model, an OpenAI-compatible endpoint;
-- `https://<workspace>--kenly-qgen-api.modal.run`: the job API.
+- `https://<workspace>--kenly-qgen-api.modal.run`: the job API and its web page.
+
+"(unauthenticated)" beside them means Modal itself doesn't ask for a login. The app checks its own tokens on every call. Put the model URL in `.env`: `evnx set KENLY_QGEN_LLM_URL=<serve URL> --yes`.
+
+Modal answers a web request that takes over 150 seconds with a redirect to keep waiting, so always pass `-L` to curl. Without it, curl prints nothing.
 
 The first request downloads the model weights (about 30 GB) into the `kenly-qgen-hf-cache` volume and starts vLLM. Expect **5–10 minutes** the first time. After that, a cold start takes 1–3 minutes, and the container stays warm for 10 minutes after the last call.
 
 Check it:
 ```bash
 curl https://<workspace>--kenly-qgen-api.modal.run/health
-curl https://<workspace>--kenly-qgen-serve.modal.run/v1/models -H "authorization: Bearer $LLM_KEY"
+evnx run -- sh -c 'curl -sSL -m 900 -w "\nHTTP %{http_code}\n" "$KENLY_QGEN_LLM_URL/v1/models" -H "authorization: Bearer $KENLY_QGEN_LLM_KEY"'
 ```
 
 ## 4. Model and GPU

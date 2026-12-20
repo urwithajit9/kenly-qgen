@@ -41,7 +41,7 @@ docs URL → 1 Collect → 2 Plan topics → 3 Draft → 4 Verify → draft .md 
 
 You need an OpenAI-compatible model endpoint. The intended one is this repo's Modal deployment ([docs/MODAL.md](docs/MODAL.md)). A local vLLM or Ollama server, or a hosted provider, works too.
 
-Settings live in a git-ignored `.env`, managed with [evnx](https://evnx.dev) (see [docs/MODAL.md](docs/MODAL.md#2-secrets-kept-in-env-with-evnx)). `evnx run` passes them to the command without exporting them into your shell:
+Settings live in a git-ignored `.env`, managed with [evnx](https://evnx.dev): `evnx validate` checks it against `.evnx.toml`, `scripts/modal-secret.sh` pushes the tokens to Modal, and `evnx run` passes them to a command without exporting them into your shell (see [docs/MODAL.md](docs/MODAL.md#2-secrets-kept-in-env-with-evnx)):
 
 ```bash
 pip install -e ".[dev]"

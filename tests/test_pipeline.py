@@ -218,3 +218,18 @@ def test_output_respects_counts():
     v = [Verified(draft=Draft.model_validate(good_draft(question=f"Question number {i} about init files?")), section=None, checks=[Check(name="x", ok=True)]) for i in range(5)]
     md = to_markdown(v, "p", "https://x", "tool", counts={"Beginner": 3})
     assert md.count("## [Beginner]") == 3
+
+
+def test_llm_client_follows_modal_long_request_redirects():
+    from kenly_qgen.llm import OpenAICompatible
+
+    def handler(req: httpx.Request) -> httpx.Response:
+        if req.method == "POST":
+            assert req.headers["authorization"] == "Bearer k"
+            return httpx.Response(303, headers={"location": "https://m.example/v1/chat/completions?__modal_function_call_id=fc-1"})
+        assert "fc-1" in str(req.url)
+        return httpx.Response(200, json={"choices": [{"message": {"content": '{"ok": true}'}}]})
+
+    client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
+    llm = OpenAICompatible("https://m.example", "model", "k", client=client, retries=0)
+    assert parse_json(llm.complete("s", "u")) == {"ok": True}
