@@ -107,7 +107,8 @@ def draft_user(topic: str, level: str, count: int, sections: list[tuple[str, str
     if kind == "domain":
         parts.append(DOMAIN_RULE)
     if avoid:
-        parts.append("Do not repeat these existing questions:\n" + "\n".join(f"- {q}" for q in avoid[:40]))
+        # All of them, trimmed: a partial list is what let near-duplicates through.
+        parts.append("Do not repeat or rephrase these existing questions:\n" + "\n".join(f"- {q[:140]}" for q in avoid[:200]))
     parts.append("Sections:")
     for url, text in sections:
         parts.append(f"=== {url}\n{text}")

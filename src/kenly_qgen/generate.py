@@ -66,7 +66,7 @@ def rebalance(items: list[PlanItem], targets: dict[str, int], sections: list[Sec
     return out
 
 
-def draft_all(llm: LLM, plan: Plan, sections: list[Section], kind: str, existing: list[str], overdraft: float = 1.4) -> list[Draft]:
+def draft_all(llm: LLM, plan: Plan, sections: list[Section], kind: str, existing: list[str], overdraft: float = 2.0) -> list[Draft]:
     """Draft each plan item. Asks for a few more than needed, since verification drops some."""
     by_id = {s.id: s for s in sections}
     drafts: list[Draft] = []

@@ -6,6 +6,7 @@ no product names.
 """
 from __future__ import annotations
 
+import difflib
 import random
 import re
 
@@ -43,6 +44,28 @@ def check_format(d: Draft) -> Check:
     if len(d.options[d.correct_index]) == lens[-1] and lens[-1] > 2.2 * max(1, lens[-2]):
         problems.append("correct option much longer than the rest")
     return Check(name="format", ok=not problems, detail=", ".join(problems))
+
+
+def repair_excerpt(d: Draft, s: Section | None, min_ratio: float = 0.9) -> Draft:
+    """Models often quote almost exactly (a changed word, dropped punctuation). Find the closest
+    passage of the same length in the section; if it is at least `min_ratio` similar, use the
+    section's own words, so the excerpt check then compares like with like."""
+    if s is None or normalise(d.excerpt) in normalise(s.text):
+        return d
+    words = s.text.split()
+    want = d.excerpt.split()
+    n = len(want)
+    if n < 4 or not words:
+        return d
+    target = normalise(d.excerpt)
+    best, best_ratio = "", 0.0
+    for size in range(max(4, n - 3), n + 4):
+        for i in range(0, max(1, len(words) - size + 1)):
+            cand = " ".join(words[i : i + size])
+            r = difflib.SequenceMatcher(None, target, normalise(cand), autojunk=False).ratio()
+            if r > best_ratio:
+                best, best_ratio = cand, r
+    return d.model_copy(update={"excerpt": best}) if best_ratio >= min_ratio else d
 
 
 def check_excerpt(d: Draft, s: Section | None) -> Check:
@@ -115,6 +138,7 @@ def verify_all(
     out: list[Verified] = []
     for n, d in enumerate(drafts):
         ref, s = check_reference(d, by_url, pages)
+        d = repair_excerpt(d, s)
         checks = [check_format(d), ref, check_excerpt(d, s)]
         dup = max((similarity(d.question, q) for q in kept), default=0.0)
         checks.append(Check(name="duplicate", ok=dup < dup_threshold, detail=f"similarity {dup:.2f}" if dup >= dup_threshold else ""))

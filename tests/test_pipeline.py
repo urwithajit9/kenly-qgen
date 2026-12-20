@@ -233,3 +233,38 @@ def test_llm_client_follows_modal_long_request_redirects():
     client = httpx.Client(transport=httpx.MockTransport(handler), follow_redirects=True)
     llm = OpenAICompatible("https://m.example", "model", "k", client=client, retries=0)
     assert parse_json(llm.complete("s", "u")) == {"ok": True}
+
+
+def test_near_miss_excerpts_are_repaired_to_the_source_words_and_far_ones_are_not():
+    from kenly_qgen.verify import repair_excerpt
+
+    s = Section(id="s1", page_url="u", anchor="a", title="t",
+                text="Intro. The init command writes a .env.example, a .env and the .evnx.toml contract in the current directory. More text follows here.",
+                hash="h")
+    near = Draft.model_validate(good_draft(excerpt="The init command writes .env.example, a .env and the .evnx.toml contract in the current directory"))
+    fixed = repair_excerpt(near, s)
+    assert check_excerpt(fixed, s).ok
+    assert fixed.excerpt.startswith("The init command writes a .env.example")
+    far = Draft.model_validate(good_draft(excerpt="evnx uploads every secret to the cloud vault automatically on each commit"))
+    assert repair_excerpt(far, s).excerpt == far.excerpt
+
+
+def test_top_up_rounds_fill_levels_that_fall_short():
+    global ALL
+    first = good_draft()
+    second = good_draft(question="Which file holds the evnx contract that declares each variable?",
+                        options=["`.evnx.toml`", "`.env.lock`", "`evnx.json`", "`.envrc`"], correct_index=0,
+                        explanation="The contract lives in .evnx.toml next to the template and the real file.")
+    ALL = [first, second]
+
+    class TwoRounds(FakeLLM):
+        def complete(self, system, user, *, schema=None, temperature=0.2):
+            if system == DRAFT_SYSTEM and self.calls["draft"] == 1:
+                self.calls["draft"] += 1
+                return json.dumps({"questions": [second]})
+            return super().complete(system, user, schema=schema, temperature=temperature)
+
+    llm = TwoRounds([first])
+    res = run(Job(url="https://docs.example.dev", targets={"Beginner": 2, "Expert": 0, "Master": 0}, delay=0), llm, client=site())
+    assert res.report["passed_by_level"]["Beginner"] == 2
+    assert "draft_1_s" in res.report["timings"]
