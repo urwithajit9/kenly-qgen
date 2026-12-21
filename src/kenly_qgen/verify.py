@@ -6,8 +6,9 @@ Cheap checks first, for every draft:
   stable (no counts, versions or dates unless the question is about them) · neutral (domain quizzes) ·
   duplicate (not a near-copy of an existing or already kept question).
 Then the model checks, side by side, only for drafts that passed the cheap ones:
-  second_answer (answered again from the whole section with the options shuffled) and
-  evidence (answered from the excerpt alone, twice with different orders; the explanation must agree).
+  second_answer (answered again from the whole section with the options shuffled),
+  evidence (answered from the excerpt alone, twice with different orders; the explanation must agree) and
+  rivals (no wrong option is made right by the related sections elsewhere in the docs; the level fits).
 """
 from __future__ import annotations
 
@@ -20,7 +21,17 @@ from collections.abc import Callable
 from .llm import LLM, LLMError, parse_json
 from .models import Check, Draft, Section, Verified, normalise
 from .parallel import pmap
-from .prompts import CHECK_SCHEMA, CHECK_SYSTEM, EVIDENCE_SCHEMA, EVIDENCE_SYSTEM, check_user, evidence_user
+from .prompts import (
+    CHECK_SCHEMA,
+    CHECK_SYSTEM,
+    EVIDENCE_SCHEMA,
+    EVIDENCE_SYSTEM,
+    RIVAL_SCHEMA,
+    RIVAL_SYSTEM,
+    check_user,
+    evidence_user,
+    rival_user,
+)
 
 BANNED_OPTIONS = re.compile(r"\b(all|none) of the (above|options)\b|\bboth (a|b|1|2)\b", re.I)
 
@@ -206,6 +217,49 @@ def check_evidence(llm: LLM, d: Draft, seed: int, rounds: int = 2) -> Check:
     return Check(name="evidence", ok=True)
 
 
+LEVEL_RANK = {"Beginner": 0, "Expert": 1, "Master": 2}
+RIVAL_SECTIONS = 4
+RIVAL_CHARS = 1500
+WORD = re.compile(r"[a-z0-9][a-z0-9_.\-]{1,}")
+STOP = {"the", "and", "for", "with", "how", "what", "when", "which", "your", "you", "use", "using", "from", "into", "that", "this", "are", "its", "does", "can", "not"}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in WORD.findall(_plain(text)) if w not in STOP}
+
+
+def related_sections(d: Draft, sections: list[Section], cited: Section | None, k: int = RIVAL_SECTIONS) -> list[Section]:
+    """The sections most likely to make a wrong option right: word overlap with the question and the
+    wrong options (no model, no index; a site has at most a few thousand sections)."""
+    want = _words(d.question + " " + " ".join(o for i, o in enumerate(d.options) if i != d.correct_index))
+    if not want:
+        return [cited] if cited else []
+    scored = sorted(((len(want & _words(s.title + " " + s.text[:3000])), n, s) for n, s in enumerate(sections)), reverse=True)
+    out = [s for score, _, s in scored[:k] if score > 0]
+    if cited and cited not in out:
+        out = [cited] + out[: k - 1]
+    return out
+
+
+def check_rivals(llm: LLM, d: Draft, sections: list[Section], cited: Section | None) -> Check:
+    """Wrong options must be wrong across the docs, not only in the cited section (`evnx help` also lists
+    commands; `evnx init` also writes .gitignore rules). The same call says which level the question fits;
+    a Beginner draft judged Master, or the reverse, is dropped."""
+    secs = related_sections(d, sections, cited)
+    wrong = [(i, o) for i, o in enumerate(d.options) if i != d.correct_index]
+    try:
+        raw = parse_json(llm.complete(RIVAL_SYSTEM, rival_user([(s.url, s.text[:RIVAL_CHARS]) for s in secs], d.question, d.options[d.correct_index], wrong), schema=RIVAL_SCHEMA, temperature=0.0))
+        also = [int(i) for i in raw.get("also_correct", []) if int(i) != d.correct_index and 0 <= int(i) <= 3]
+        level = str(raw.get("level", d.level))
+    except (LLMError, KeyError, TypeError, ValueError) as e:
+        return Check(name="rivals", ok=False, detail=f"check failed: {e}")
+    if also:
+        return Check(name="rivals", ok=False, detail="also correct per the docs: " + "; ".join(d.options[i] for i in also[:2]))
+    if level in LEVEL_RANK and abs(LEVEL_RANK[level] - LEVEL_RANK[d.level]) >= 2:
+        return Check(name="rivals", ok=False, detail=f"reads as {level}, not {d.level}")
+    return Check(name="rivals", ok=True)
+
+
 def check_neutral(d: Draft, products: list[str]) -> Check:
     text = normalise(d.question + " " + d.options[d.correct_index])
     hits = [p for p in products if re.search(rf"\b{re.escape(p.lower())}\b", text)]
@@ -254,7 +308,10 @@ def verify_all(
         first = check_answer(llm, d, s, seed=n)
         if not first.ok:
             return [first]
-        return [first, check_evidence(llm, d, seed=n)]
+        ev = check_evidence(llm, d, seed=n)
+        if not ev.ok:
+            return [first, ev]
+        return [first, ev, check_rivals(llm, d, sections, s)]
 
     results = dict(zip(todo, pmap(model_checks, todo, on_done=on_done)))
 

@@ -10,7 +10,7 @@ from kenly_qgen.llm import parse_json
 from kenly_qgen.models import Draft, PlanItem, Section, text_hash
 from kenly_qgen.output import existing_questions, to_markdown
 from kenly_qgen.pipeline import Job, run
-from kenly_qgen.prompts import CHECK_SYSTEM, DRAFT_SYSTEM, EVIDENCE_SYSTEM, PLAN_SYSTEM
+from kenly_qgen.prompts import CHECK_SYSTEM, DRAFT_SYSTEM, EVIDENCE_SYSTEM, PLAN_SYSTEM, RIVAL_SYSTEM
 from kenly_qgen.generate import rebalance
 from kenly_qgen.verify import check_excerpt, check_format, similarity
 
@@ -118,7 +118,7 @@ class FakeLLM:
     def __init__(self, drafts: list[dict], wrong_check_for: set[str] = frozenset()):
         self.drafts = drafts
         self.wrong = wrong_check_for
-        self.calls = {"plan": 0, "draft": 0, "check": 0, "evidence": 0, "warm": 0}
+        self.calls = {"plan": 0, "draft": 0, "check": 0, "evidence": 0, "warm": 0, "rivals": 0}
         self.lock = threading.Lock()
 
     def complete(self, system, user, *, schema=None, temperature=0.2):
@@ -154,6 +154,9 @@ class FakeLLM:
             target = next(d for d in ALL if d["question"] == q)
             correct = target["options"][target["correct_index"]]
             return json.dumps({"answer_index": next(int(i) for i, o in opts if o == correct), "explanation_agrees": True})
+        if system == RIVAL_SYSTEM:
+            self.calls["rivals"] += 1
+            return json.dumps({"also_correct": [], "level": "Expert"})
         raise AssertionError(system[:40])
 
 
@@ -189,6 +192,7 @@ def test_pipeline_keeps_only_verified_questions_and_writes_kenly_markdown():
     assert llm.calls["check"] == 2  # only drafts that passed the cheap checks reach the second answer
     assert llm.calls["evidence"] == 2  # and only one that passed it is read again from the excerpt, twice
     assert llm.calls["warm"] == 1
+    assert llm.calls["rivals"] == 1  # and then its wrong options are checked across the docs
     assert res.report["passed"] == 1 and res.report["short_of_target"] == {"Beginner": 1, "Expert": 1, "Master": 0}
 
     md = res.markdown

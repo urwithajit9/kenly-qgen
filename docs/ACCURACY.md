@@ -22,6 +22,7 @@ Model checks run only for drafts that passed the cheap ones, several at a time:
 |---|---|
 | second_answer | the model answers again from the **whole section**, options shuffled; it must pick the marked option and see no other defensible one |
 | evidence | the model answers from the **quote alone**, twice with different orders; both times it must pick the marked option, and the explanation must agree with it |
+| rivals | the 4 sections most related to the question and its wrong options (word overlap, no model) are shown with the wrong options; none may be correct there too (`evnx help` also lists commands). The same call rates the level; a draft two levels off (Beginner read as Master) is dropped |
 
 ## Measuring
 

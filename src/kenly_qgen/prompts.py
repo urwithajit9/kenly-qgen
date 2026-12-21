@@ -120,6 +120,29 @@ EVIDENCE_SCHEMA = {
 }
 
 
+RIVAL_SYSTEM = f"""You check the WRONG options of a quiz question against several documentation sections.
+Use only the sections. For each wrong option, decide whether these sections make it a correct answer
+to the question too (for example another command that also does it). List those options; list none
+if every wrong option is clearly wrong here. Also say which level the question fits.
+{LEVEL_GUIDE}"""
+
+RIVAL_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "also_correct": {"type": "array", "items": {"type": "integer", "minimum": 0, "maximum": 3}, "maxItems": 3},
+        "level": {"type": "string", "enum": ["Beginner", "Expert", "Master"]},
+    },
+    "required": ["also_correct", "level"],
+    "additionalProperties": False,
+}
+
+
+def rival_user(sections: list[tuple[str, str]], question: str, correct: str, wrong: list[tuple[int, str]]) -> str:
+    parts = ["Sections:"] + [f"=== {url}\n{text}" for url, text in sections]
+    parts.append(f"Question: {question}\nCorrect option: {correct}\nWrong options:\n" + "\n".join(f"{i}. {o}" for i, o in wrong))
+    return "\n\n".join(parts)
+
+
 def plan_user(pages: list[tuple[str, str, str]], targets: dict[str, int], kind: str, subject: str) -> str:
     lines = ["Pages (id | title | headings):"]
     lines += [f"{pid} | {title} | {heads}" for pid, title, heads in pages]

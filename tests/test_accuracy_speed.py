@@ -180,3 +180,34 @@ def test_progress_reports_steps_and_throttles_counts():
     first = {s["key"]: s for s in out[-1]["steps"]}
     assert first["collect"] == {"key": "collect", "label": "Read the docs", "state": "done", "done": 10, "total": 10}
     assert [s["key"] for s in out[-1]["steps"]] == ["collect", "model", "plan", "draft", "verify"]
+
+
+# ── Rivals: wrong options must be wrong across the docs; the level must fit ──
+
+from kenly_qgen.prompts import RIVAL_SYSTEM  # noqa: E402
+from kenly_qgen.verify import check_rivals, related_sections  # noqa: E402
+
+
+class RivalReader:
+    def __init__(self, also, level="Beginner"):
+        self.also, self.level, self.user = also, level, ""
+
+    def complete(self, system, user, *, schema=None, temperature=0.2):
+        assert system == RIVAL_SYSTEM
+        self.user = user
+        return json.dumps({"also_correct": self.also, "level": self.level})
+
+
+def test_rivals_reject_a_wrong_option_that_another_page_makes_right():
+    # b03: `evnx help` also lists the commands
+    d = Draft(level="Beginner", question="Which command lists every evnx subcommand?", options=["evnx list", "evnx commands", "evnx show", "evnx help"],
+              correct_index=1, explanation="It prints them.", reference="https://x.dev/install", excerpt="`evnx commands` prints every subcommand", topics=["cli"])
+    secs = [sec(1, 1, "Install", "evnx commands prints every subcommand as well."), sec(2, 2, "Help", "evnx help lists all commands with a short description."), sec(3, 3, "Docker", "Containers.")]
+    reader = RivalReader([3])
+    c = check_rivals(reader, d, secs, secs[0])
+    assert not c.ok and "evnx help" in c.detail
+    assert "evnx help lists all commands" in reader.user  # the related page was shown, not only the cited one
+    assert {"s1", "s2"} <= {s.id for s in related_sections(d, secs, secs[0])}  # the cited section and the related one
+    assert check_rivals(RivalReader([]), d, secs, secs[0]).ok
+    assert "reads as Master" in check_rivals(RivalReader([], level="Master"), d, secs, secs[0]).detail
+    assert check_rivals(RivalReader([], level="Expert"), d, secs, secs[0]).ok  # one level off is a judgement call: kept
