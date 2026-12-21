@@ -1,8 +1,14 @@
 """Step 4: verify each draft automatically. A draft that fails any check is not offered for review.
 
-Checks: format, excerpt found word for word, reference resolves to a collected section (the page answered
-200 and the anchor exists), an independent second answer agrees, not a near-duplicate, and (domain quizzes)
-no product names.
+Cheap checks first, for every draft:
+  format · reference (the page answered 200, the anchor exists) · excerpt (found word for word) ·
+  literal (every flag, number, file name and id in the correct option is in the excerpt) ·
+  stable (no counts, versions or dates unless the question is about them) · neutral (domain quizzes) ·
+  duplicate (not a near-copy of an existing or already kept question).
+Then the model checks, side by side, only for drafts that passed the cheap ones:
+  second_answer (answered again from the whole section with the options shuffled),
+  evidence (answered from the excerpt alone, twice with different orders; the explanation must agree) and
+  rivals (no wrong option is made right by the related sections elsewhere in the docs; the level fits).
 """
 from __future__ import annotations
 
@@ -10,9 +16,22 @@ import difflib
 import random
 import re
 
+from collections.abc import Callable
+
 from .llm import LLM, LLMError, parse_json
 from .models import Check, Draft, Section, Verified, normalise
-from .prompts import CHECK_SCHEMA, CHECK_SYSTEM, check_user
+from .parallel import pmap
+from .prompts import (
+    CHECK_SCHEMA,
+    CHECK_SYSTEM,
+    EVIDENCE_SCHEMA,
+    EVIDENCE_SYSTEM,
+    RIVAL_SCHEMA,
+    RIVAL_SYSTEM,
+    check_user,
+    evidence_user,
+    rival_user,
+)
 
 BANNED_OPTIONS = re.compile(r"\b(all|none) of the (above|options)\b|\bboth (a|b|1|2)\b", re.I)
 
@@ -116,6 +135,131 @@ def check_answer(llm: LLM, d: Draft, s: Section | None, seed: int) -> Check:
     return Check(name="second_answer", ok=True)
 
 
+# Literal tokens in an answer: `code`, --flags, -f, file-like names (.env, a/b, a_b), numbers.
+CODE_SPAN = re.compile(r"`([^`]+)`")
+FLAG = re.compile(r"(?<![\w-])--?[a-zA-Z][\w-]*")
+FILEISH = re.compile(r"(?<![\w])(?:\.[\w][\w.\-]*|[\w\-]+(?:[./_][\w\-]+)+)")
+NUMBER = re.compile(r"(?<![\w.])\d+(?:\.\d+)*(?![\w])")
+
+
+def _plain(text: str) -> str:
+    """Normalise for literal matching. Docs sites sometimes turn `--` into an em or en dash, even in code."""
+    t = normalise(text)
+    return re.sub(r"[\u2014\u2013]", "--", t)
+
+
+def literals(option: str) -> list[str]:
+    found: list[str] = []
+    for span in CODE_SPAN.findall(option):
+        found.append(span.strip())
+    bare = CODE_SPAN.sub(" ", option)
+    for rx in (FLAG, FILEISH, NUMBER):
+        found += [m.group(0) for m in rx.finditer(bare)]
+    return [f for f in dict.fromkeys(found) if len(f) >= 1]
+
+
+def check_literal(d: Draft) -> Check:
+    """Every command, flag, file name, id and number in the correct option must be in the excerpt:
+    a draft that names `t3_modern` or 'exit code 2' must be able to point at those words."""
+    ex = _plain(d.excerpt)
+    missing = []
+    for lit in literals(d.options[d.correct_index]):
+        want = _plain(lit)
+        if want and want not in ex:
+            # A code span may hold a whole command; accept it when each of its words is in the excerpt.
+            words = [w for w in re.split(r"\s+", want) if w]
+            if len(words) > 1 and all(w in ex for w in words):
+                continue
+            missing.append(lit)
+    return Check(name="literal", ok=not missing, detail=("not in the excerpt: " + ", ".join(missing[:4])) if missing else "")
+
+
+COUNT_FACT = re.compile(r"\b(\d+|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve)\s+(checks?|steps?|commands?|options?|ways?|modes?|rules?|formats?|files?|flags?|sections?|subcommands?|providers?|destinations?|categories|types?)\b", re.I)
+VERSION = re.compile(r"\bv?\d+\.\d+(?:\.\d+)?\b")
+DATE = re.compile(r"\b(19|20)\d{2}\b")
+
+
+def check_stable(d: Draft) -> Check:
+    """Counts, versions and dates go stale with the next release; reject them in the correct option
+    unless the question itself is about that number."""
+    answer = d.options[d.correct_index]
+    q = d.question.lower()
+    problems = []
+    if COUNT_FACT.search(answer) and not re.search(r"\bhow many\b", q):
+        problems.append("a count")
+    if VERSION.search(answer) and "version" not in q:
+        problems.append("a version number")
+    if DATE.search(answer) and not re.search(r"\b(year|when|date)\b", q):
+        problems.append("a year")
+    return Check(name="stable", ok=not problems, detail=("the answer depends on " + " and ".join(problems)) if problems else "")
+
+
+def check_evidence(llm: LLM, d: Draft, seed: int, rounds: int = 2) -> Check:
+    """Answer from the excerpt alone, `rounds` times with the options in different orders. Every round
+    must pick the marked option, and the explanation must agree with it. This is what catches a draft
+    whose quote is real but doesn't say what the marked answer claims."""
+    for r in range(rounds):
+        order = list(range(4))
+        random.Random(seed * 101 + r + 7).shuffle(order)
+        shuffled = [d.options[i] for i in order]
+        try:
+            raw = parse_json(llm.complete(EVIDENCE_SYSTEM, evidence_user(d.excerpt, d.question, shuffled, d.explanation), schema=EVIDENCE_SCHEMA, temperature=0.0))
+            idx = int(raw["answer_index"])
+            agrees = bool(raw.get("explanation_agrees", False))
+        except (LLMError, KeyError, TypeError, ValueError) as e:
+            return Check(name="evidence", ok=False, detail=f"check failed: {e}")
+        if idx < 0 or idx > 3:
+            return Check(name="evidence", ok=False, detail="the excerpt does not settle the question")
+        if order[idx] != d.correct_index:
+            return Check(name="evidence", ok=False, detail=f"from the excerpt alone: {d.options[order[idx]]}")
+        if not agrees:
+            return Check(name="evidence", ok=False, detail="the explanation does not match the marked option")
+    return Check(name="evidence", ok=True)
+
+
+LEVEL_RANK = {"Beginner": 0, "Expert": 1, "Master": 2}
+RIVAL_SECTIONS = 4
+RIVAL_CHARS = 1500
+WORD = re.compile(r"[a-z0-9][a-z0-9_.\-]{1,}")
+STOP = {"the", "and", "for", "with", "how", "what", "when", "which", "your", "you", "use", "using", "from", "into", "that", "this", "are", "its", "does", "can", "not"}
+
+
+def _words(text: str) -> set[str]:
+    return {w for w in WORD.findall(_plain(text)) if w not in STOP}
+
+
+def related_sections(d: Draft, sections: list[Section], cited: Section | None, k: int = RIVAL_SECTIONS) -> list[Section]:
+    """The sections most likely to make a wrong option right: word overlap with the question and the
+    wrong options (no model, no index; a site has at most a few thousand sections)."""
+    want = _words(d.question + " " + " ".join(o for i, o in enumerate(d.options) if i != d.correct_index))
+    if not want:
+        return [cited] if cited else []
+    scored = sorted(((len(want & _words(s.title + " " + s.text[:3000])), n, s) for n, s in enumerate(sections)), reverse=True)
+    out = [s for score, _, s in scored[:k] if score > 0]
+    if cited and cited not in out:
+        out = [cited] + out[: k - 1]
+    return out
+
+
+def check_rivals(llm: LLM, d: Draft, sections: list[Section], cited: Section | None) -> Check:
+    """Wrong options must be wrong across the docs, not only in the cited section (`evnx help` also lists
+    commands; `evnx init` also writes .gitignore rules). The same call says which level the question fits;
+    a Beginner draft judged Master, or the reverse, is dropped."""
+    secs = related_sections(d, sections, cited)
+    wrong = [(i, o) for i, o in enumerate(d.options) if i != d.correct_index]
+    try:
+        raw = parse_json(llm.complete(RIVAL_SYSTEM, rival_user([(s.url, s.text[:RIVAL_CHARS]) for s in secs], d.question, d.options[d.correct_index], wrong), schema=RIVAL_SCHEMA, temperature=0.0))
+        also = [int(i) for i in raw.get("also_correct", []) if int(i) != d.correct_index and 0 <= int(i) <= 3]
+        level = str(raw.get("level", d.level))
+    except (LLMError, KeyError, TypeError, ValueError) as e:
+        return Check(name="rivals", ok=False, detail=f"check failed: {e}")
+    if also:
+        return Check(name="rivals", ok=False, detail="also correct per the docs: " + "; ".join(d.options[i] for i in also[:2]))
+    if level in LEVEL_RANK and abs(LEVEL_RANK[level] - LEVEL_RANK[d.level]) >= 2:
+        return Check(name="rivals", ok=False, detail=f"reads as {level}, not {d.level}")
+    return Check(name="rivals", ok=True)
+
+
 def check_neutral(d: Draft, products: list[str]) -> Check:
     text = normalise(d.question + " " + d.options[d.correct_index])
     hits = [p for p in products if re.search(rf"\b{re.escape(p.lower())}\b", text)]
@@ -131,24 +275,58 @@ def verify_all(
     kind: str,
     products: list[str],
     dup_threshold: float = 0.7,
+    on_done: Callable[[int], None] | None = None,
 ) -> list[Verified]:
     by_url = {s.url: s for s in sections}
     by_url.update({s.page_url: s for s in sections if s.page_url not in by_url})
-    kept: list[str] = list(existing)
-    out: list[Verified] = []
-    for n, d in enumerate(drafts):
+
+    # 1. Cheap checks, in order, for every draft.
+    staged: list[tuple[Draft, Section | None, list[Check]]] = []
+    for d in drafts:
         ref, s = check_reference(d, by_url, pages)
         d = repair_excerpt(d, s)
-        checks = [check_format(d), ref, check_excerpt(d, s)]
-        dup = max((similarity(d.question, q) for q in kept), default=0.0)
-        checks.append(Check(name="duplicate", ok=dup < dup_threshold, detail=f"similarity {dup:.2f}" if dup >= dup_threshold else ""))
+        checks = [check_format(d), ref, check_excerpt(d, s), check_literal(d), check_stable(d)]
         if kind == "domain":
             checks.append(check_neutral(d, products))
-        # The costly check last, and only for drafts that passed everything else.
-        if all(c.ok for c in checks):
-            checks.append(check_answer(llm, d, s, seed=n))
+        staged.append((d, s, checks))
+
+    # 2. Skip the model for drafts that already failed, or copy an existing question.
+    def dup_of(d: Draft, against: list[str]) -> float:
+        return max((similarity(d.question, q) for q in against), default=0.0)
+
+    # A near-copy of an earlier candidate is skipped too: the model needn't check the same question twice.
+    todo: list[int] = []
+    candidates: list[str] = list(existing)
+    for n, (d, _, c) in enumerate(staged):
+        if all(x.ok for x in c) and dup_of(d, candidates) < dup_threshold:
+            todo.append(n)
+            candidates.append(d.question)
+
+    # 3. The model checks, side by side.
+    def model_checks(n: int) -> list[Check]:
+        d, s, _ = staged[n]
+        first = check_answer(llm, d, s, seed=n)
+        if not first.ok:
+            return [first]
+        ev = check_evidence(llm, d, seed=n)
+        if not ev.ok:
+            return [first, ev]
+        return [first, ev, check_rivals(llm, d, sections, s)]
+
+    results = dict(zip(todo, pmap(model_checks, todo, on_done=on_done)))
+
+    # 4. Duplicates in order: a draft may not repeat an existing question or one kept before it.
+    kept: list[str] = list(existing)
+    out: list[Verified] = []
+    for n, (d, s, checks) in enumerate(staged):
+        dup = dup_of(d, kept)
+        checks = checks + [Check(name="duplicate", ok=dup < dup_threshold, detail=f"similarity {dup:.2f}" if dup >= dup_threshold else "")]
+        checks += results.get(n, [])
         v = Verified(draft=d, section=s, checks=checks)
-        if v.passed:
+        if v.passed and n in results:
             kept.append(d.question)
+        elif n not in results and all(c.ok for c in checks):
+            # Never offer a draft the model didn't check.
+            v = Verified(draft=d, section=s, checks=checks + [Check(name="second_answer", ok=False, detail="not checked")])
         out.append(v)
     return out

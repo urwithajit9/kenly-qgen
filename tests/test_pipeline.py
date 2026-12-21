@@ -1,5 +1,6 @@
 import json
 import re
+import threading
 
 import httpx
 import pytest
@@ -9,7 +10,7 @@ from kenly_qgen.llm import parse_json
 from kenly_qgen.models import Draft, PlanItem, Section, text_hash
 from kenly_qgen.output import existing_questions, to_markdown
 from kenly_qgen.pipeline import Job, run
-from kenly_qgen.prompts import CHECK_SYSTEM, DRAFT_SYSTEM, PLAN_SYSTEM
+from kenly_qgen.prompts import CHECK_SYSTEM, DRAFT_SYSTEM, EVIDENCE_SYSTEM, PLAN_SYSTEM, RIVAL_SYSTEM
 from kenly_qgen.generate import rebalance
 from kenly_qgen.verify import check_excerpt, check_format, similarity
 
@@ -117,13 +118,21 @@ class FakeLLM:
     def __init__(self, drafts: list[dict], wrong_check_for: set[str] = frozenset()):
         self.drafts = drafts
         self.wrong = wrong_check_for
-        self.calls = {"plan": 0, "draft": 0, "check": 0}
+        self.calls = {"plan": 0, "draft": 0, "check": 0, "evidence": 0, "warm": 0, "rivals": 0}
+        self.lock = threading.Lock()
 
     def complete(self, system, user, *, schema=None, temperature=0.2):
+        with self.lock:
+            return self._complete(system, user)
+
+    def _complete(self, system, user):
+        if system.startswith("Reply with the word ok"):
+            self.calls["warm"] += 1
+            return "ok"
         if system == PLAN_SYSTEM:
             self.calls["plan"] += 1
-            ids = re.findall(r"^(s\d+) \|", user, flags=re.M)
-            return json.dumps({"items": [{"level": "Beginner", "topic": "init", "section_ids": ids[:2], "count": 2}, {"level": "Expert", "topic": "sync", "section_ids": ["nope", ids[-1]], "count": 1}]})
+            ids = re.findall(r"^(p\d+) \|", user, flags=re.M)
+            return json.dumps({"items": [{"level": "Beginner", "topic": "init", "page_ids": ids[:2], "count": 2}, {"level": "Expert", "topic": "sync", "page_ids": ["nope", ids[-1]], "count": 1}]})
         if system == DRAFT_SYSTEM:
             self.calls["draft"] += 1
             batch, self.drafts = self.drafts, []
@@ -138,6 +147,16 @@ class FakeLLM:
             if q in self.wrong:
                 idx = (idx + 1) % 4
             return json.dumps({"answer_index": idx, "another_defensible": False, "reason": "matches"})
+        if system == EVIDENCE_SYSTEM:
+            self.calls["evidence"] += 1
+            q = re.search(r"Question: (.*)", user).group(1)
+            opts = re.findall(r"^(\d)\. (.*)$", user, flags=re.M)
+            target = next(d for d in ALL if d["question"] == q)
+            correct = target["options"][target["correct_index"]]
+            return json.dumps({"answer_index": next(int(i) for i, o in opts if o == correct), "explanation_agrees": True})
+        if system == RIVAL_SYSTEM:
+            self.calls["rivals"] += 1
+            return json.dumps({"also_correct": [], "level": "Expert"})
         raise AssertionError(system[:40])
 
 
@@ -166,11 +185,14 @@ def test_pipeline_keeps_only_verified_questions_and_writes_kenly_markdown():
     passed = [v.draft.question for v in res.verified if v.passed]
     assert passed == [ok["question"]]
     why = {v.draft.question: {c.name for c in v.failures} for v in res.verified}
-    assert why[bad_excerpt["question"]] == {"excerpt"}
+    assert why[bad_excerpt["question"]] == {"excerpt", "literal"}  # its quote names none of the files in the answer
     assert "reference" in why[bad_ref["question"]]
     assert why[dup["question"]] == {"duplicate"}
     assert why[disagree["question"]] == {"second_answer"}
     assert llm.calls["check"] == 2  # only drafts that passed the cheap checks reach the second answer
+    assert llm.calls["evidence"] == 2  # and only one that passed it is read again from the excerpt, twice
+    assert llm.calls["warm"] == 1
+    assert llm.calls["rivals"] == 1  # and then its wrong options are checked across the docs
     assert res.report["passed"] == 1 and res.report["short_of_target"] == {"Beginner": 1, "Expert": 1, "Master": 0}
 
     md = res.markdown

@@ -46,3 +46,21 @@ def test_model_key_is_never_a_command_line_argument():
     src = open(modal_app.__file__).read()
     assert '"--api-key"' not in src
     assert '"VLLM_API_KEY"' in src
+
+
+def test_a_running_job_reports_its_progress(monkeypatch):
+    monkeypatch.setenv("KENLY_QGEN_API_TOKEN", "t0ken")
+    snap = {"elapsed_s": 12.0, "steps": [{"key": "collect", "label": "Read the docs", "state": "active", "done": 3, "total": 96}]}
+    sent = {}
+
+    class Running:
+        def get(self, timeout=0):
+            raise TimeoutError
+
+    monkeypatch.setattr(modal_app.modal.FunctionCall, "from_id", staticmethod(lambda job_id: Running()))
+    c = TestClient(modal_app.build_api(lambda payload: sent.setdefault("p", payload) and "fc-1", progress_of={"fc-1": snap}.get))
+    h = {"authorization": "Bearer t0ken"}
+    assert c.post("/jobs", json={"url": "https://docs.evnx.dev", "fresh": True}, headers=h).status_code == 202
+    assert sent["p"]["fresh"] is True
+    r = c.get("/jobs/fc-1", headers=h).json()
+    assert r == {"id": "fc-1", "status": "running", "progress": snap}

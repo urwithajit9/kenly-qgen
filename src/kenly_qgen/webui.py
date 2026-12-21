@@ -70,6 +70,7 @@ PAGE = r"""<!doctype html>
       <input id="products" placeholder="evnx, dotenvx">
       <label for="existing">Existing questions to avoid repeating (Kenly Markdown, optional)</label>
       <textarea id="existing" maxlength="500000"></textarea>
+      <label style="display:flex; gap:.5rem; align-items:center; font-weight:normal"><input id="fresh" type="checkbox" style="width:auto"> Fetch a fresh copy of the site (ignore the copy saved in the last 24 h)</label>
       <button class="primary" id="go" type="submit">Start job</button>
       <p id="formmsg" class="mut"></p>
     </form>
@@ -124,6 +125,7 @@ PAGE = r"""<!doctype html>
         counts: [$("b"), $("e"), $("m")].map((x) => Number(x.value || 0)),
         products: $("products").value.split(",").map((s) => s.trim()).filter(Boolean),
         existing_markdown: $("existing").value, max_pages: Number($("pages").value || 500),
+        fresh: $("fresh").checked,
       };
       const { id } = await call("/jobs", { method: "POST", body: JSON.stringify(body) });
       $("jobid").value = id; store.set("qgen-job", id);
@@ -139,7 +141,18 @@ PAGE = r"""<!doctype html>
     store.set("qgen-job", id);
     try {
       const j = await call("/jobs/" + encodeURIComponent(id));
-      if (j.status === "running") { $("status").className = "mut"; $("status").textContent = "Running… checked " + new Date().toLocaleTimeString(); return false; }
+      if (j.status === "running") {
+        $("status").className = "mut";
+        const p = j.progress;
+        if (p && p.steps) {
+          const mark = { done: "✓", active: "…", waiting: "·" };
+          $("status").textContent = p.steps.map((s) => mark[s.state] + " " + s.label +
+            (s.total ? " " + (s.done || 0) + "/" + s.total : "") + (s.note ? " (" + s.note + ")" : "")).join("\n") +
+            "\n" + Math.round(p.elapsed_s) + " s so far";
+          $("status").style.whiteSpace = "pre-line";
+        } else { $("status").textContent = "Running… checked " + new Date().toLocaleTimeString(); }
+        return false;
+      }
       clearInterval(timer); timer = null;
       if (j.status === "failed") { $("status").className = "err"; $("status").textContent = "Failed: " + (j.error || "unknown error"); return true; }
       last = j;
@@ -149,7 +162,7 @@ PAGE = r"""<!doctype html>
       return true;
     } catch (e) { $("status").className = "err"; $("status").textContent = e.message; clearInterval(timer); timer = null; return true; }
   }
-  function poll() { clearInterval(timer); check(); timer = setInterval(check, 15000); }
+  function poll() { clearInterval(timer); check(); timer = setInterval(check, 5000); }
   $("check").addEventListener("click", poll);
 
   function download(name, text, type) {

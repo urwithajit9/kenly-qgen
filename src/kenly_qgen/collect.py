@@ -5,7 +5,9 @@ Respects robots.txt, waits between requests, caps the page count and identifies 
 """
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
 import re
 import socket
 import time
@@ -13,6 +15,7 @@ import xml.etree.ElementTree as ET
 from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from pathlib import Path
 from urllib.parse import urldefrag, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
@@ -53,6 +56,41 @@ class CollectResult:
     pages: dict[str, int] = field(default_factory=dict)  # page URL → HTTP status
     skipped: list[str] = field(default_factory=list)  # URLs refused by robots.txt or off-site
     source: str = ""  # llms.txt | sitemap | crawl
+    from_cache: int = 0  # pages the site said were unchanged (304), read from the saved copy
+    fetched: int = 0  # pages downloaded in full
+
+
+class CrawlCache:
+    """A saved copy of a site's pages, reused for `max_age` seconds.
+
+    Reuse is never blind: each page is asked for again with If-None-Match / If-Modified-Since, and the
+    saved text is used only when the site answers 304 Not Modified. Those answers are tiny, so a repeat
+    run spends seconds on pages that didn't change instead of downloading them again."""
+
+    def __init__(self, directory: str | Path, max_age: float = 24 * 3600, clock: Callable[[], float] = time.time):
+        self.dir = Path(directory)
+        self.max_age = max_age
+        self.clock = clock
+
+    def _path(self, root: str) -> Path:
+        return self.dir / (hashlib.sha256(root.encode()).hexdigest()[:24] + ".json")
+
+    def load(self, root: str) -> dict[str, dict]:
+        p = self._path(root)
+        try:
+            data = json.loads(p.read_text())
+        except (OSError, ValueError):
+            return {}
+        if data.get("root") != root or self.clock() - float(data.get("saved_at", 0)) > self.max_age:
+            return {}
+        return data.get("pages", {})
+
+    def save(self, root: str, pages: dict[str, dict]) -> None:
+        self.dir.mkdir(parents=True, exist_ok=True)
+        p = self._path(root)
+        tmp = p.with_suffix(".tmp")
+        tmp.write_text(json.dumps({"root": root, "saved_at": self.clock(), "pages": pages}))
+        tmp.replace(p)
 
 
 class Collector:
@@ -64,6 +102,9 @@ class Collector:
         delay: float = 1.0,
         sleep: Callable[[float], None] = time.sleep,
         user_agent: str = USER_AGENT,
+        cache: CrawlCache | None = None,
+        fresh: bool = False,
+        on_page: Callable[[int, int | None], None] | None = None,
     ):
         if not root.startswith(("http://", "https://")):
             root = "https://" + root
@@ -79,15 +120,19 @@ class Collector:
         self._last = 0.0
         self.robots = RobotFileParser()
         self.robots.parse([])
+        self.cache = cache
+        self.fresh = fresh
+        self.on_page = on_page
 
     # ── HTTP ──────────────────────────────────────────────────────────────────
-    def _get(self, url: str) -> httpx.Response | None:
-        wait = self._last + self.delay - time.monotonic()
+    def _get(self, url: str, headers: dict[str, str] | None = None, delay: float | None = None) -> httpx.Response | None:
+        gap = self.delay if delay is None else delay
+        wait = self._last + gap - time.monotonic()
         if wait > 0 and self._last:
             self.sleep(wait)
         self._last = time.monotonic()
         try:
-            return self.client.get(url)
+            return self.client.get(url, headers=headers or None)
         except httpx.HTTPError:
             return None
 
@@ -149,6 +194,9 @@ class Collector:
             seeds = self._from_sitemap()
             res.source, crawl = ("sitemap", False) if seeds else ("crawl", True)
         queue = deque(seeds or [self.root])
+        total = None if crawl else min(len(seeds), self.max_pages)
+        saved = {} if (self.cache is None or self.fresh) else self.cache.load(self.root)
+        keep: dict[str, dict] = {}
         seen: set[str] = set()
         n = 0
         while queue and len(res.pages) < self.max_pages:
@@ -161,18 +209,33 @@ class Collector:
             if not self._allowed(url):
                 res.skipped.append(url)
                 continue
-            r = self._get(url)
+            old = saved.get(url)
+            headers, gap = None, None
+            if old and (old.get("etag") or old.get("last_modified")):
+                headers = {k: v for k, v in (("if-none-match", old.get("etag")), ("if-modified-since", old.get("last_modified"))) if v}
+                # A "has it changed?" question costs the site almost nothing; ask a few a second.
+                gap = min(self.delay, 0.25)
+            r = self._get(url, headers=headers, delay=gap)
             if r is None:
                 continue
-            res.pages[url] = r.status_code
-            if r.status_code != 200:
+            if r.status_code == 304 and old:
+                status, ctype, final, body = 200, old["ctype"], old["final"], old["text"]
+                etag, lastmod = old.get("etag"), old.get("last_modified")
+                res.from_cache += 1
+            else:
+                status, ctype, final, body = r.status_code, r.headers.get("content-type", ""), str(r.url).split("#")[0], r.text
+                etag, lastmod = r.headers.get("etag"), r.headers.get("last-modified")
+                res.fetched += 1
+            res.pages[url] = status
+            if self.on_page:
+                self.on_page(len(res.pages), total)
+            if status != 200:
                 continue
-            ctype = r.headers.get("content-type", "")
-            final = str(r.url).split("#")[0]
+            keep[url] = {"ctype": ctype, "final": final, "text": body, "etag": etag, "last_modified": lastmod}
             if "markdown" in ctype or final.endswith(".md"):
-                found = markdown_sections(final, r.text)
+                found = markdown_sections(final, body)
             elif "html" in ctype:
-                found, links = html_sections(final, r.text)
+                found, links = html_sections(final, body)
                 if crawl:
                     queue.extend(l for l in links if l not in seen)
             else:
@@ -180,6 +243,11 @@ class Collector:
             for s in found:
                 n += 1
                 res.sections.append(s.model_copy(update={"id": f"s{n}"}))
+        if self.cache is not None and keep:
+            try:
+                self.cache.save(self.root, keep)
+            except OSError:
+                pass  # a cache that can't be written only makes the next run slower
         return res
 
 

@@ -13,3 +13,4 @@ out/
 # ── evnx generated ─────────────────────────────────────────
 # Written by evnx. These files may contain secrets — do not commit.
 .evnx/backups.json
+.kenly-qgen-cache/
