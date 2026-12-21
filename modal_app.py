@@ -35,6 +35,11 @@ app = modal.App(APP_NAME)
 secret = modal.Secret.from_name("kenly-qgen", required_keys=["KENLY_QGEN_LLM_KEY", "KENLY_QGEN_API_TOKEN"])
 hf_cache = modal.Volume.from_name("kenly-qgen-hf-cache", create_if_missing=True)
 vllm_cache = modal.Volume.from_name("kenly-qgen-vllm-cache", create_if_missing=True)
+# A saved copy of each site, reused for 24 h only where the site answers 304 Not Modified.
+crawl_cache = modal.Volume.from_name("kenly-qgen-crawl", create_if_missing=True)
+# Live progress per job id, for GET /jobs/{id} while a run is going.
+progress_store = modal.Dict.from_name("kenly-qgen-progress", create_if_missing=True)
+CRAWL_DIR = "/crawl"
 
 vllm_image = (
     modal.Image.debian_slim(python_version="3.12")
@@ -79,12 +84,14 @@ def serve():
     subprocess.Popen(cmd, env=env)
 
 
-@app.function(image=job_image, secrets=[secret], timeout=3 * 60 * MINUTES, max_containers=4)
+@app.function(image=job_image, secrets=[secret], timeout=3 * 60 * MINUTES, max_containers=4, volumes={CRAWL_DIR: crawl_cache})
 def generate(payload: dict) -> dict:
     """Run one job. Calls the model through `serve`'s public URL with its API key."""
+    from kenly_qgen.collect import CrawlCache
     from kenly_qgen.llm import OpenAICompatible
     from kenly_qgen.output import rejected_json
     from kenly_qgen.pipeline import DEFAULT_TARGETS, Job, run
+    from kenly_qgen.progress import Progress
 
     targets = dict(zip(DEFAULT_TARGETS, payload.get("counts") or DEFAULT_TARGETS.values()))
     job = Job(
@@ -97,21 +104,31 @@ def generate(payload: dict) -> dict:
         existing_markdown=payload.get("existing_markdown", ""),
         max_pages=min(int(payload.get("max_pages", 500)), 500),
         delay=max(float(payload.get("delay", 1.0)), 1.0),  # never faster than one request a second
+        fresh=bool(payload.get("fresh", False)),
     )
+    job_id = modal.current_function_call_id()
+
+    def sink(snapshot: dict) -> None:
+        progress_store[job_id] = snapshot
+
+    progress = Progress(sink=sink)
     extra = {"chat_template_kwargs": {"enable_thinking": False}} if "qwen3" in MODEL.lower() else None
     llm = OpenAICompatible(serve.get_web_url(), MODEL, os.environ["KENLY_QGEN_LLM_KEY"], extra=extra)
-    res = run(job, llm)
-    return {"markdown": res.markdown, "report": res.report, "rejected": rejected_json(res.verified)}
+    crawl_cache.reload()
+    res = run(job, llm, progress=progress, cache=CrawlCache(CRAWL_DIR))
+    crawl_cache.commit()
+    return {"markdown": res.markdown, "report": res.report, "rejected": rejected_json(res.verified), "progress": progress.snapshot()}
 
 
 @app.function(image=job_image, secrets=[secret])
 @modal.asgi_app()
 def api():
-    return build_api(lambda payload: generate.spawn(payload).object_id)
+    return build_api(lambda payload: generate.spawn(payload).object_id, progress_store.get)
 
 
-def build_api(spawn):
-    """The job API as a FastAPI app; `spawn(payload) -> job id` starts a run (Modal in production, a stub in tests)."""
+def build_api(spawn, progress_of=lambda job_id: None):
+    """The job API as a FastAPI app; `spawn(payload) -> job id` starts a run (Modal in production, a stub
+    in tests), and `progress_of(job id)` returns the latest progress snapshot, if any."""
     import hmac
 
     from fastapi import Depends, FastAPI, Header, HTTPException
@@ -137,6 +154,7 @@ def build_api(spawn):
         products: list[str] = Field(default=[], max_length=20)
         existing_markdown: str = Field(default="", max_length=500_000)
         max_pages: int = Field(default=500, ge=1, le=500)
+        fresh: bool = False  # ignore the saved copy of the site
 
     @web.post("/jobs", status_code=202, dependencies=[Depends(auth)])
     def start(job: JobIn) -> dict:
@@ -150,7 +168,11 @@ def build_api(spawn):
             call = modal.FunctionCall.from_id(job_id)
             result = call.get(timeout=0)
         except TimeoutError:
-            return {"id": job_id, "status": "running"}
+            try:
+                progress = progress_of(job_id)
+            except Exception:
+                progress = None
+            return {"id": job_id, "status": "running", "progress": progress}
         except modal.exception.NotFoundError:
             raise HTTPException(status_code=404, detail="no such job") from None
         except Exception as e:  # the job itself failed

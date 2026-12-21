@@ -36,9 +36,30 @@ def main(argv: list[str] | None = None) -> int:
     g.add_argument("--llm-url", default=os.environ.get("KENLY_QGEN_LLM_URL", ""))
     g.add_argument("--model", default=os.environ.get("KENLY_QGEN_LLM_MODEL", "Qwen/Qwen3-14B"))
     g.add_argument("--api-key", default=os.environ.get("KENLY_QGEN_LLM_KEY", ""))
+    g.add_argument("--fresh", action="store_true", help="ignore the saved copy of the site")
+    g.add_argument("--cache-dir", type=Path, default=Path(os.environ.get("KENLY_QGEN_CACHE", ".kenly-qgen-cache")), help="where the 24 h site copy is kept")
     g.add_argument("-v", "--verbose", action="store_true")
+    e = sub.add_parser("eval", help="score the checks against labelled drafts (see evals/)")
+    e.add_argument("labels", type=Path)
+    e.add_argument("--site", default="", help="docs root; with --llm-url, runs every check (otherwise only the cheap ones, offline)")
+    e.add_argument("--llm-url", default=os.environ.get("KENLY_QGEN_LLM_URL", ""))
+    e.add_argument("--model", default=os.environ.get("KENLY_QGEN_LLM_MODEL", "Qwen/Qwen3-14B"))
+    e.add_argument("--api-key", default=os.environ.get("KENLY_QGEN_LLM_KEY", ""))
+    e.add_argument("--rows", action="store_true", help="print every draft's verdict")
     a = p.parse_args(argv)
-    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s")
+    logging.basicConfig(level=logging.INFO if a.verbose else logging.WARNING, format="%(levelname)s %(message)s") if a.cmd == "generate" else None
+    if a.cmd == "eval":
+        from .evaluate import run_eval
+
+        llm = None
+        if a.site and a.llm_url:
+            extra = {"chat_template_kwargs": {"enable_thinking": False}} if "qwen3" in a.model.lower() else None
+            llm = OpenAICompatible(a.llm_url, a.model, a.api_key, extra=extra)
+        res = run_eval(a.labels, llm=llm, site=a.site or None)
+        if not a.rows:
+            res.pop("rows")
+        print(json.dumps(res, indent=2))
+        return 0
     if not a.llm_url:
         p.error("set --llm-url or KENLY_QGEN_LLM_URL (see README: deploy modal_app.py first)")
     counts = [int(x) for x in a.counts.split(",")]
@@ -56,7 +77,10 @@ def main(argv: list[str] | None = None) -> int:
         delay=a.delay,
     )
     extra = {"chat_template_kwargs": {"enable_thinking": False}} if "qwen3" in a.model.lower() else None
-    res = run(job, OpenAICompatible(a.llm_url, a.model, a.api_key, extra=extra))
+    from .collect import CrawlCache
+
+    job.fresh = a.fresh
+    res = run(job, OpenAICompatible(a.llm_url, a.model, a.api_key, extra=extra), cache=CrawlCache(a.cache_dir))
     a.out.write_text(res.markdown)
     a.out.with_suffix(".rejected.json").write_text(rejected_json(res.verified))
     print(json.dumps(res.report, indent=2))
