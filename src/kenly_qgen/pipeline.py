@@ -4,6 +4,7 @@ from __future__ import annotations
 import logging
 import threading
 import time
+from datetime import datetime, timezone
 from dataclasses import dataclass, field
 from urllib.parse import urlparse
 
@@ -12,7 +13,7 @@ import httpx
 from .collect import Collector, CrawlCache
 from .generate import draft_all, make_plan
 from .llm import LLM, LLMError
-from .models import LEVELS, Verified
+from .models import LEVELS, PlanItem, Verified
 from .output import existing_questions, report, to_markdown
 from .progress import Progress
 
@@ -20,6 +21,25 @@ log = logging.getLogger(__name__)
 
 # Pool sizes Kenly needs to serve 5 / 8 / 10 questions per attempt.
 DEFAULT_TARGETS = {"Beginner": 15, "Expert": 24, "Master": 30}
+
+
+MIN_PAGES = 3  # below this, warn that the address is probably not the docs
+
+
+def top_up_items(items: list[PlanItem], short: dict[str, int]) -> list[PlanItem]:
+    """One planned draft per missing question, spread over each short level's topics (drafting then
+    adds its usual spares). Before, every topic asked for up to 6 more, which on a failing site meant
+    hundreds of drafts."""
+    out: list[PlanItem] = []
+    for level, need in short.items():
+        mine = [i for i in items if i.level == level]
+        if not mine:
+            continue
+        counts = [0] * len(mine)
+        for k in range(need):
+            counts[k % len(mine)] += 1
+        out += [i.model_copy(update={"count": c}) for i, c in zip(mine, counts) if c]
+    return out
 
 
 @dataclass
@@ -74,6 +94,7 @@ def run(
     progress = progress or Progress()
     subject = job.subject or urlparse(job.url if "://" in job.url else "https://" + job.url).netloc
     timings: dict[str, float] = {}
+    started = time.monotonic()
     warmer = warm_up(llm, progress) if warm else None
 
     t = time.monotonic()
@@ -85,6 +106,12 @@ def run(
     timings["collect_s"] = round(time.monotonic() - t, 1)
     log.info("collected %d sections from %d pages via %s", len(col.sections), len(col.pages), col.source)
     progress.step("collect", "done", done=len(col.pages), total=len(col.pages), note=f"{len(col.sections)} sections" + (f", {col.from_cache} unchanged since the last run" if col.from_cache else ""))
+    warnings: list[str] = []
+    if len(col.pages) < MIN_PAGES:
+        warnings.append(
+            f"Only {len(col.pages)} page(s) found at {job.url}. Questions come from documentation; "
+            "a docs address (often docs.<your site>) usually has far more to draw on."
+        )
     if not col.sections:
         raise RuntimeError(f"no readable sections at {job.url} (pages: {len(col.pages)}, refused by robots.txt: {len(col.skipped)})")
     existing = existing_questions(job.existing_markdown) if job.existing_markdown else []
@@ -104,6 +131,8 @@ def run(
     progress.step("plan", "done", note=f"{len(plan.items)} topics")
 
     verified: list[Verified] = []
+    new: list[Verified] = []
+    stopped = ""
     for round_no in range(1 + job.top_up_rounds):
         if round_no == 0:
             todo = plan
@@ -113,8 +142,12 @@ def run(
             short = {k: v for k, v in short.items() if v > 0}
             if not short:
                 break
-            items = [i.model_copy(update={"count": min(6, short[i.level])}) for i in plan.items if i.level in short]
-            todo = plan.model_copy(update={"items": items})
+            if not any(v.passed for v in new):
+                # Same pages, same prompts: another round would fail the same way and only burn GPU time.
+                stopped = "the last round kept nothing, so no top-up was tried"
+                log.info("stopping: %s", stopped)
+                break
+            todo = plan.model_copy(update={"items": top_up_items(plan.items, short)})
             log.info("top-up round %d for %s", round_no, short)
         note = "" if round_no == 0 else f"top-up round {round_no}"
         t = time.monotonic()
@@ -131,7 +164,7 @@ def run(
         timings[f"verify_{round_no}_s"] = round(time.monotonic() - t, 1)
         progress.step("verify", "active", done=len(drafts), total=len(drafts), note=f"{sum(v.passed for v in verified)} kept so far")
     progress.step("draft", "done")
-    progress.step("verify", "done", note=f"{sum(v.passed for v in verified)} of {len(verified)} kept")
+    progress.step("verify", "done", note=f"{sum(v.passed for v in verified)} of {len(verified)} kept" + (f"; {stopped}" if stopped else ""))
     rep = report(verified) | {
         "timings": timings,
         "source": col.source,
@@ -139,7 +172,11 @@ def run(
         "pages_from_cache": col.from_cache,
         "sections": len(col.sections),
         "robots_skipped": len(col.skipped),
+        "warnings": warnings,
+        "stopped": stopped,
+        "finished_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
     }
+    rep["timings"]["total_s"] = round(time.monotonic() - started, 1)
     rep["short_of_target"] = {lvl: max(0, job.targets.get(lvl, 0) - rep["passed_by_level"][lvl]) for lvl in LEVELS}
     md = to_markdown(verified, job.prefix, job.url, job.kind, counts=job.targets)
     return Result(markdown=md, report=rep, verified=verified)

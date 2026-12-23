@@ -16,7 +16,7 @@ from collections import deque
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
-from urllib.parse import urldefrag, urljoin, urlparse
+from urllib.parse import quote, urldefrag, urljoin, urlparse
 from urllib.robotparser import RobotFileParser
 
 import httpx
@@ -108,8 +108,7 @@ class Collector:
     ):
         if not root.startswith(("http://", "https://")):
             root = "https://" + root
-        self.root = root.rstrip("/") + "/"
-        self.origin = f"{urlparse(self.root).scheme}://{urlparse(self.root).netloc}"
+        self._set_root(root)
         # Real runs only reach public addresses; tests pass their own client with a mock transport.
         self.client = client or httpx.Client(timeout=20, follow_redirects=True, event_hooks={"request": [public_only]}, max_redirects=5)
         self.client.headers["user-agent"] = user_agent
@@ -141,6 +140,23 @@ class Collector:
 
     def _on_site(self, url: str) -> bool:
         return url.startswith(self.root) or url.rstrip("/") + "/" == self.root
+
+    def _set_root(self, root: str) -> None:
+        self.root = root.rstrip("/") + "/"
+        self.origin = f"{urlparse(self.root).scheme}://{urlparse(self.root).netloc}"
+
+    def _follow_root_redirect(self) -> None:
+        """evnx.dev → www.evnx.dev: without this, every link on the site looks like another site's."""
+        r = self._get(self.root)
+        if r is None:
+            return
+        final = str(r.url).split("#")[0]
+        a, b = urlparse(self.root), urlparse(final)
+        same_site = a.netloc.removeprefix("www.") == b.netloc.removeprefix("www.")
+        if same_site and b.netloc != a.netloc and b.path.startswith(a.path.rstrip("/") or "/"):
+            self._set_root(f"{b.scheme}://{b.netloc}{a.path}")
+        elif same_site and b.scheme != a.scheme:
+            self._set_root(f"{b.scheme}://{a.netloc}{a.path}")
 
     # ── Discovery ─────────────────────────────────────────────────────────────
     def _load_robots(self) -> None:
@@ -184,6 +200,7 @@ class Collector:
 
     # ── Run ───────────────────────────────────────────────────────────────────
     def collect(self) -> CollectResult:
+        self._follow_root_redirect()
         self._load_robots()
         res = CollectResult(sections=[])
         queue: deque[str]
@@ -302,7 +319,31 @@ def html_sections(page_url: str, html: str) -> tuple[list[Section], list[str]]:
         else:
             buf.append(el.get_text(" ", strip=True))
     flush()
-    return sections, _dedupe(links)
+    return _unique_links(sections), _dedupe(links)
+
+
+def _unique_links(sections: list[Section]) -> list[Section]:
+    """Sections whose heading has no id would all share the page's URL, and a question citing one could be
+    checked against another. Give each a text-fragment link (#:~:text=…), which browsers scroll to."""
+    plain = [s for s in sections if not s.anchor]
+    if len(plain) < 2:
+        return sections
+    used: set[str] = {s.anchor for s in sections if s.anchor}
+    out = []
+    for s in sections:
+        if s.anchor:
+            out.append(s)
+            continue
+        words = (s.title if s.title and s.title != s.page_url else s.text).split()
+        for n in (6, 10, 16, 24):
+            frag = ":~:text=" + quote(" ".join(words[:n]), safe="")
+            if frag not in used:
+                break
+        else:
+            frag += f"&n={len(out)}"  # identical opening words: still a distinct reference
+        used.add(frag)
+        out.append(s.model_copy(update={"anchor": frag}))
+    return out
 
 
 def github_slug(title: str) -> str:
