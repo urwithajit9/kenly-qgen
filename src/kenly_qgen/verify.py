@@ -17,6 +17,7 @@ import random
 import re
 
 from collections.abc import Callable
+from urllib.parse import unquote
 
 from .llm import LLM, LLMError, parse_json
 from .models import Check, Draft, Section, Verified, normalise
@@ -101,7 +102,7 @@ def check_excerpt(d: Draft, s: Section | None) -> Check:
 
 def check_reference(d: Draft, by_url: dict[str, Section], pages: dict[str, int]) -> tuple[Check, Section | None]:
     ref = d.reference.strip()
-    s = by_url.get(ref) or by_url.get(ref.rstrip("/"))
+    s = by_url.get(ref) or by_url.get(ref.rstrip("/")) or by_url.get(unquote(ref))
     if s is None:
         return Check(name="reference", ok=False, detail=f"not one of the collected sections: {ref}"), None
     status = pages.get(s.page_url, 200)
@@ -278,6 +279,7 @@ def verify_all(
     on_done: Callable[[int], None] | None = None,
 ) -> list[Verified]:
     by_url = {s.url: s for s in sections}
+    by_url.update({unquote(s.url): s for s in sections if unquote(s.url) not in by_url})  # a model may decode %20
     by_url.update({s.page_url: s for s in sections if s.page_url not in by_url})
 
     # 1. Cheap checks, in order, for every draft.
